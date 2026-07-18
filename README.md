@@ -1,74 +1,235 @@
-# Dự án SOS GPS Tracker - ESP32-S3
+# BA.SEW Firmware — ESP32-S3 SOS GPS Tracker
 
-Tài liệu này mô tả chi tiết kiến trúc và luồng hoạt động (workflow) của toàn bộ dự án định vị vị trí và cảnh báo khẩn cấp dựa trên nền tảng **ESP32-S3**, kết hợp mô-đun 4G LTE (**SIM7680C**), module **GPS**, dải LED NeoPixel và còi báo động. Dự án hoạt động theo cơ chế đa nhiệm sử dụng **FreeRTOS**.
+**Thiết bị cảnh báo khẩn cấp thông minh**: GPS realtime · SOS SMS/gọi cascade · geofence · 4G LTE (SIM7680C) + WiFi fallback · FreeRTOS đa nhiệm.
 
----
+<p align="center">
+  <img alt="ESP32" src="https://img.shields.io/badge/ESP32--S3-E7352C?style=for-the-badge&logo=espressif&logoColor=white" />
+  <img alt="FreeRTOS" src="https://img.shields.io/badge/FreeRTOS-multicore-000000?style=for-the-badge" />
+  <img alt="PlatformIO" src="https://img.shields.io/badge/PlatformIO-orange?style=for-the-badge&logo=platformio&logoColor=white" />
+  <img alt="4G LTE" src="https://img.shields.io/badge/SIM7680C-4G_LTE-blue?style=for-the-badge" />
+  <img alt="Cloudflare" src="https://img.shields.io/badge/Cloudflare_Workers-F38020?style=for-the-badge&logo=cloudflare&logoColor=white" />
+</p>
 
-## 1. Tổng quan Kiến trúc
-
-Dự án được chia thành các phân hệ chính (module/subsystem) chịu trách nhiệm riêng biệt:
-- **`Storage`**: Quản lý bộ nhớ Flash (LittleFS) để lưu trữ cấu hình (số điện thoại, tọa độ Home, thông tin WiFi, v.v.).
-- **`WiFiManager` & `webserver`**: Cung cấp giao diện Web Portal (Captive Portal) để người dùng cài đặt và tùy chỉnh thiết bị mà không cần code lại.
-- **`GPS` & `geofencing` & `assistnow`**: Đọc/xử lý dữ liệu định vị từ module GPS (qua TinyGPSPlus), đo khoảng cách đến vị trí nhà (Geofence) và sử dụng chức năng A-GPS (AssistNow) để bắt vệ tinh nhanh hơn.
-- **`SIM7680C` & `signal`**: Quản lý giao tiếp AT Command với module SIM 4G, thực hiện việc gửi SMS, gọi điện, truy cập HTTP(s), và liên tục theo dõi cường độ sóng mạng (CSQ/dBM).
-- **`tracking`**: Đóng gói dữ liệu vị trí và trạng thái, gửi lên Server trung tâm qua HTTP POST.
-- **`button` & `buzzer` & `strip`**: Xử lý đầu vào từ vi điều khiển (nút cứng SOS), đầu ra (nháy chuỗi LED NeoPixel, hú còi cảnh báo).
+> Full-stack IoT: **firmware nhúng + edge backend + web map + landing bán hàng**.
 
 ---
 
-## 2. Luồng Khởi động (Boot Sequence)
-Luồng khởi động được đặt trong hàm `setup()` (`main.cpp`):
-1. **Khởi tạo Serial & Mutex**: Cho phép xuất log Serial an toàn khi chạy đa luồng.
-2. **Khởi tạo Bộ nhớ (`initStorage`)**: Đọc file config (JSON hoặc nvs/LittleFS file) trên Flash nạp vào RAM.
-3. **Hardware Init (`buzzer_init`, `initStrip`)**: Thiết lập Output cho còi và hệ thống hiệu ứng LED báo hiệu.
-4. **Kết nối mạng (`initWiFi`)**: Cố gắng kết nối vào điểm truy cập WiFi đã ghi nhớ trước đó.
-5. **Dựng Web Portal (`initFriendlyNamePortal`)**: Bật giao diện cấu hình qua WiFi trực tiếp cục bộ.
-6. **Khởi tạo Tracking/Geofencing**: Tạo cấu trúc lưu các mốc tọa độ và config thông số post dữ liệu.
-7. **Phân luồng Task**: Hệ thống sẽ tạo và phân chia tài nguyên CPU ra để chạy các luồng song song thông qua FreeRTOS `xTaskCreatePinnedToCore`.
+## Demo / ecosystem
+
+| Thành phần | Repo / path | Live |
+|---|---|---|
+| Firmware (repo này) | `src/` · PlatformIO | — |
+| Edge API | `cloudflare/` Worker + KV | deploy bằng Wrangler |
+| Self-host relay | `selfhost-relay/` | Node `POST /update` |
+| Web map source | `webtool/` | React + Leaflet |
+| Map production | [`Tracking_page`](https://github.com/ThanhVu220809/Tracking_page) | [Live map](https://thanhvu220809.github.io/Tracking_page/) |
+| Landing bán hàng | [`Landing_page`](https://github.com/ThanhVu220809/Landing_page) | GitHub Pages |
 
 ---
 
-## 3. Các tiến trình chạy nền (FreeRTOS Tasks)
-Do dự án sử dụng RTOS, sau tiến trình khởi động, thiết bị sẽ hoạt động độc lập trên các task sau:
+## Hardware & board
 
-- **`gpsTask`**: Liên tục đọc dữ liệu NMEA thông qua Serial của bộ thu GPS, bóc tách ra các thông số (Lat, Lng, Độ cao, Vận tốc, Số lượng vệ tinh, chất lượng tín hiệu HDOP).
-- **`simInit`**: Task tồn tại trong giai đoạn đầu để kích hoạt mô-đun SIM7680C, đăng ký nhà mạng, mở kết nối Internet (PDP Context), cấu hình TCP/UDP/HTTP. 
-- **`sigMon` (Signal Monitor)**: Giám sát chạy ẩn định kỳ đo lường mức tín hiệu WiFi và cường độ SIM mạng CSQ/dBm.
-- **`ledTask`**: Cập nhật hiệu ứng cho LED strip tương đương với trạng thái thực hiện các luồng mạng hoặc định vị.
-- **`monTask`**: Module in Debug Log định kỳ xuống màn hình console (khoảng cách nhà, fix gps, internet status).
-- **`btnTask`**: Tiến trình vòng lặp đọc trạng thái nút bấm khẩn cấp để nhận diện các thao tác nhấp-thả kích hoạt luồng SOS.
-- **`Tracking_Loop()`**: Nút vòng `loop()` cơ sở, thực hiện POST tọa độ thiết bị định kỳ lên server. 
+- **MCU**: ESP32-S3 (LilyGO T-Display-S3 / NodeMCU-32S3 dev) · PSRAM · LittleFS 16MB
+- **Modem**: SIM7680C — SMS, voice call, HTTP qua AT command
+- **GNSS**: GPS module + **AssistNow (A-GPS)** cold-start nhanh hơn
+- **HMI**: nút SOS cứng · buzzer · NeoPixel / status LED · (SSD1306 optional)
+- **Config**: Captive portal WiFi — cấu hình không cần reflash
 
 ---
 
-## 4. Luồng Hoạt động Cảnh báo khẩn cấp (SOS Workflow)
-Logic xử lý được quản lý tại file `src/button/button.cpp`. Khi người dùng ấn nút, tiến trình hoạt động như sau:
+## Vì sao architecture này “pro”?
 
-1. **Phân tích thao tác bấm:**
-   - **Bấm đúp (Double-click)**: Khởi chạy SOS ngầm (gửi SMS + Call), còi báo âm thanh (buzzer) **không kêu**.
-   - **Bấm giữ (Hold 1 - 3 giây)**: Khởi chạy luồng SOS toàn diện (nhắn tin + điện thoại) VÀ còi báo (buzzer) **hú âm thanh cảnh báo SOS dài chuẩn**.
-   - **Bấm giữ lâu (Hold > 3 giây)**: Rút hoặc Hủy bỏ SOS / Tắt còi đang phát, đưa hệ thống về bình thường.
+### 1. FreeRTOS — không nhồi hết vào `loop()`
 
-2. **Kích hoạt trình SOS (`sosTask`)**:
-   - Hệ thống đặt cờ `SOS_ACTIVE = true` (tạm dừng gửi tọa độ định kỳ HTTP dư thừa nhằm dành toàn bộ CPU cho sóng viễn thông khẩn).
-   - Thiết bị đóng gói nội dung SMS bằng cách lấy kinh/vĩ độ chuyển thành Google MAP link cùng một Website xem vị trí trực tiếp.
-   - **Phát tán SMS tuần tự (SMS Fanout)**: Theo danh sách số (CALL_1, CALL_2, CALL_3 và HOTLINE), thiết bị truyền AT Command nhắn nội dung khẩn cấp qua SIM.
-   - **Cuộc gọi Cascade**: Thiết bị tạo cuộc gọi thoại đến số ưu tiên CALL_1. Nếu không được phản hồi trong T gian quy định hoặc dập máy -> Xoay sang gọi tuần tự CALL_2, CALL_3, HOTLINE cho tới khi có người bắt máy báo hiệu nghe xong. 
+| Task | Việc |
+|---|---|
+| `gpsTask` | Đọc NMEA · parse TinyGPSPlus · lat/lng/speed/HDOP/sats |
+| `simInit` | Power-on modem · đăng ký mạng · PDP · HTTP |
+| `sigMon` | Giám sát CSQ (SIM) + RSSI (WiFi) |
+| `btnTask` | Debounce · double-click / hold / long-hold |
+| `ledTask` | Hiệu ứng LED theo trạng thái mạng/GPS/SOS |
+| `monTask` | Debug log định kỳ |
+| `loop` / tracking | Adaptive HTTP POST toạ độ |
+
+Mutex serial log, pin task theo core — ổn định khi SOS và tracking tranh modem.
+
+### 2. SOS workflow (tính mạng)
+
+```text
+Double-click  → SMS + call cascade, buzzer TẮT (im lặng)
+Hold 1–3s     → SMS + call + buzzer hú SOS
+Hold > 3s     → Hủy SOS / tắt còi
+
+SOS active    → tạm dừng tracking HTTP (nhường modem cho khẩn cấp)
+SMS fanout    → CALL_1, CALL_2, CALL_3, HOTLINE (nội dung + Google Maps link)
+Call cascade  → gọi tuần tự đến khi có người nghe
+```
+
+### 3. Tracking thích ứng (tiết kiệm data & quota)
+
+| Trạng thái | Nhịp POST |
+|---|---|
+| Đang di chuyển | ~10 phút / lần |
+| Đứng yên | ~30 phút / lần |
+| Di chuyển đủ xa | tăng nhịp |
+| SOS active | pause tracking |
+
+Payload JSON: `deviceId`, lat/lng, geofence on/off, distance-to-home, `insideGeofence`, …
+
+### 4. Dual path mạng
+
+```text
+POST location
+   │
+   ├─ 1) WiFi HTTPClient  → OK? done
+   └─ 2) SIM7680C HTTP    → fallback 4G
+         (ép http:// trên modem — tránh TLS handshake fail)
+```
+
+### 5. Geofencing
+
+- Lưu mốc **HOME** trên flash  
+- **Haversine** → khoảng cách mét  
+- Radius cấu hình (vd 50m) → flag `insideGeofence` lên server  
+- Server / web có thể alert khi ra ngoài vùng an toàn  
+
+### 6. Offline config UX
+
+`WiFiManager` + `webserver` captive portal: SĐT khẩn, home, WiFi, URL tracking — user field setup, dev không flash từng máy.
 
 ---
 
-## 5. Luồng Báo Cáo Tracking (Tracking Workflow)
-Được quản lý trong `src/tracking/tracking.cpp`. Chức năng này cập nhật dữ liệu lên máy chủ theo nhịp thích ứng để giảm quota request khi triển khai nhiều thiết bị: khoảng 10 phút/lần khi đang di chuyển, 30 phút/lần khi đứng yên, và chỉ tăng nhịp khi thiết bị đã di chuyển đủ xa.
+## Sơ đồ tổng thể
 
-1. **Kiểm tra trạng thái hệ thống**: Nếu SOS đang kích hoạt, hủy vòng lặp gửi để bảo toàn kết nối viễn thông.
-2. **Đóng gói Payload JSON**: Gói chứa: ID (`TRACKER_KV`), Kinh độ, Vĩ độ, Bật/tắt Geofencing, Khoảng cách Home, Trạng thái trong hay ngoài vòng an toàn.
-3. **Thanh toán gói tin tải (HTTP POST)**:
-   - **Cơ chế 1: WiFi**: Thử nghiệm thư viện chuẩn `HTTPClient` qua kết nối WiFi bảo mật. Nếu OK -> Xong.
-   - **Cơ chế 2: 4G SIM**: Nếu kết nối mạng qua WiFi ngắt, lệnh rẽ nhánh điều khiển SIM7680C mở phiên TCP/IP truyền giao thức HTTP gửi lượng JSON này đi.
+```text
+                 ┌──────────────────────────────────────────┐
+                 │              ESP32-S3 Firmware           │
+                 │  GPS · AssistNow · Geofence · Storage    │
+                 │  Button/SOS · Buzzer · LED · WiFi portal │
+                 │  SIM7680C (SMS / Call / HTTP)            │
+                 └─────────────┬────────────▲───────────────┘
+                       POST /update    config portal
+                               │            │
+               ┌───────────────▼────────────┴───────────────┐
+               │  Cloudflare Worker (KV)  OR  selfhost-relay │
+               │  /update  /api/devices  /api/location       │
+               │  /api/history  /api/geolocate               │
+               └───────────────┬────────────────────────────┘
+                               │
+               ┌───────────────▼────────────────────────────┐
+               │  webtool / Tracking_page (Leaflet map)     │
+               │  Landing_page (bán hàng + deep-link map)   │
+               └────────────────────────────────────────────┘
+```
 
 ---
 
-## 6. Tính năng mở rộng: Hàng rào địa lý (Geofencing)
-Thiết bị cho phép lưu trữ một tọa độ cắm mốc `HOME` (VD: Địa chỉ nhà trẻ, khuôn viên công ty). 
-Modul `geofencing` sử dụng định luật chéo (Haversine Formula) cập nhật khoảng cách vật lý thực tế từ thiết bị đến tọa độ HOME này liên tục. 
-Dựa vào bán kính quy định (VD: 50m), phần mềm nhúng sẽ check và gửi một flag Boolean (`insideGeofence`) lên Server. Server có thể dựa vào flag này gửi Push Notification ngay về đt của chủ thiết bị nếu người thân vô tình mang thiết bị đi xa quá giới hạn an toàn.
+## Cấu trúc repo
+
+```text
+esp32_sim_neo10/
+├── src/
+│   ├── main.cpp              # boot · create tasks
+│   ├── GPS/ · assistnow/ · geofencing/
+│   ├── DATAEG/SIM7680C.*     # AT command modem
+│   ├── tracking/             # adaptive POST + ConnectionManager
+│   ├── button/ · buzzer/
+│   ├── WiFiManager/ · webserver/
+│   ├── Storage/              # LittleFS config
+│   ├── signal/               # CSQ / RSSI monitor
+│   └── network_location/     # fallback netloc
+├── lib/Config/
+├── platformio.ini            # LilyGO T-Display-S3 · Arduino 3.1.1
+├── cloudflare/               # Worker + wrangler + KV
+├── selfhost-relay/           # Node relay đơn giản (TLS-friendly cho SIM)
+├── webtool/                  # React map source (Webpack)
+└── docs/
+```
+
+---
+
+## Build firmware
+
+**Yêu cầu:** [PlatformIO](https://platformio.org/) · board ESP32-S3 có PSRAM khuyến nghị.
+
+```bash
+pio run -e nodemcu-32s3-dev
+pio run -e nodemcu-32s3-dev -t upload
+pio device monitor -b 115200
+```
+
+Lib chính: TinyGPSPlus · ArduinoJson · ESPAsyncWebServer · AsyncTCP · Adafruit GFX/SSD1306.
+
+---
+
+## Backend nhanh
+
+### Cloudflare Workers
+
+```bash
+cd cloudflare
+npm install
+npx wrangler login
+npx wrangler kv:namespace create "TRACKER_DATA"
+# dán id vào wrangler.toml
+npx wrangler deploy
+npx wrangler tail   # xem log POST từ thiết bị
+```
+
+Firmware tracking URL ví dụ: `https://gps-tracker.<you>.workers.dev/update`
+
+### Self-host relay (SIM bắt TLS dễ hơn `workers.dev`)
+
+```bash
+cd selfhost-relay
+npm start
+# PORT=8787  RELAY_STORE_PATH=./data/relay-store.json
+```
+
+Chi tiết: [`cloudflare/README.md`](./cloudflare/README.md) · [`selfhost-relay/README.md`](./selfhost-relay/README.md).
+
+---
+
+## Web map (dev)
+
+```bash
+cd webtool
+npm install
+# TRACKER_API_BASE=https://your-api.example.com
+npm run dev
+```
+
+Production map: repo [`Tracking_page`](https://github.com/ThanhVu220809/Tracking_page).
+
+---
+
+## Logic đáng đọc trong source
+
+1. **`src/button/button.cpp`** — state machine SOS (double / hold / cancel)  
+2. **`src/tracking/tracking.cpp`** — adaptive interval + WiFi→SIM failover  
+3. **`src/geofencing/geofencing.cpp`** — Haversine + radius  
+4. **`src/DATAEG/SIM7680C.cpp`** — AT SMS/call/HTTP production-hardened  
+5. **`src/assistnow/`** — A-GPS bootstrap  
+6. **`cloudflare/worker.js`** — edge ingest + history keys `HISTORY:<id>:<ts>`
+
+---
+
+## An toàn & field notes
+
+- Số khẩn / WiFi lưu LittleFS — không hard-code production secret vào git  
+- Khi SOS: ưu tiên modem cho SMS/call, không spam tracking  
+- SIM path dùng HTTP plain khi cần (modem TLS hạn chế); terminate TLS ở reverse proxy self-host  
+- Geofence chỉ reliable khi GPS fix tốt — UI map hiện `locSource` / accuracy  
+
+---
+
+## License / origin
+
+Fork phát triển từ upstream [`2289thanhvu/esp32_sim_neo10`](https://github.com/2289thanhvu/esp32_sim_neo10) — BA.SEW product stack (landing + tracking + commerce).
+
+---
+
+<p align="center">
+  <strong>One button. Real location. Family notified.</strong><br/>
+  ESP32-S3 · FreeRTOS · 4G · Cloudflare · Leaflet
+</p>
